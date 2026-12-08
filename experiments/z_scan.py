@@ -1,4 +1,10 @@
-"""Axial PSF stack: step the z stage through a range and save one 16-bit grayscale PNG per position.
+"""Axial PSF stack: step the z stage through a range and save every slice as a raw uint16 .npy,
+plus a 16-bit grayscale PNG every --png-every slices for a quick look.
+
+Saves to U:\\eng_research_cisl\\syc\\autonomous_microscopy\\PSFs\\stack_<n>\\
+    npy\\img_z<um>.npy   every slice (uncompressed: the data to analyse)
+    png\\img_z<um>.png   every --png-every slices
+    metadata.json
 
 Run from the project root, for example:
     uv run python -m experiments.z_scan --exposure-s 1/11 --gain-db 6
@@ -31,10 +37,12 @@ parser.add_argument("--center-mm", type=float, default=4.1, help="scan centre (d
 parser.add_argument("--half-range-mm", type=float, default=0.15, help="scan half range (default 0.15)")
 parser.add_argument("--n-steps", type=int, default=75, help="number of slices (default 75)")
 parser.add_argument("--settle-s", type=float, default=1.0, help="vibration wait after each move (default 1.0)")
+parser.add_argument("--png-every", type=int, default=10, help="also save a PNG every N slices (default 10)")
 args = parser.parse_args()
 
 Z_SERIAL = "27266403"
-SAVE_DIR_BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "psfs", "stack")
+DATA_ROOT = r"U:\eng_research_cisl\syc\autonomous_microscopy\PSFs"   # research share, not the home drive (quota)
+SAVE_DIR_BASE = os.path.join(DATA_ROOT, "stack")
 
 # Generate scan positions
 axial_scan = np.linspace(args.center_mm - args.half_range_mm, args.center_mm + args.half_range_mm, args.n_steps)
@@ -53,7 +61,9 @@ with ZStage(Z_SERIAL) as stage, Camera(exposure_us=args.exposure_s * 1e6, gain_d
     while os.path.exists(f"{SAVE_DIR_BASE}_{run_idx}"):
         run_idx += 1
     SAVE_DIR = f"{SAVE_DIR_BASE}_{run_idx}"
-    os.makedirs(SAVE_DIR)
+    NPY_DIR, PNG_DIR = os.path.join(SAVE_DIR, "npy"), os.path.join(SAVE_DIR, "png")
+    os.makedirs(NPY_DIR)
+    os.makedirs(PNG_DIR)
     print(f"Saving to {SAVE_DIR}")
 
     # settings as read back from the devices, plus each frame's actual position
@@ -65,11 +75,17 @@ with ZStage(Z_SERIAL) as stage, Camera(exposure_us=args.exposure_s * 1e6, gain_d
         for ii, target_pos in enumerate(axial_scan):
             print(f" slice {ii + 1} / {len(axial_scan)}: moving to {target_pos:.4f}...")
             z = stage.move_to(target_pos, settle_s=args.settle_s)
-            filename = os.path.join(SAVE_DIR, f"img_z{round(target_pos * 1e3)}.png")
-            img = cam.snap_png(filename)  # 16-bit grayscale PNG
-            metadata["frames"].append({"file": os.path.basename(filename), "target_mm": float(target_pos),
+            name = f"img_z{round(target_pos * 1e3)}"
+            png = None
+            if ii % args.png_every == 0:
+                png = f"png/{name}.png"
+                img = cam.snap_png(os.path.join(SAVE_DIR, png))  # same frame also goes to the .npy below
+            else:
+                img = cam.snap()
+            np.save(os.path.join(NPY_DIR, f"{name}.npy"), img)
+            metadata["frames"].append({"npy": f"npy/{name}.npy", "png": png, "target_mm": float(target_pos),
                                        "position_mm": z, "max": int(img.max())})
-            print(f" captured {filename}  (max {int(img.max())})")
+            print(f" captured {name}.npy{' + .png' if png else ''}  (max {int(img.max())})")
     finally:
         metadata["ended"] = datetime.now().isoformat(timespec="seconds")
         with open(os.path.join(SAVE_DIR, "metadata.json"), "w") as f:

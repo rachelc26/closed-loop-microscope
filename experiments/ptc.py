@@ -1,6 +1,6 @@
 """Photon transfer curve (PTC) calibration at one gain: sweep exposure under steady light, then take dark frames.
 
-Saves raw .npy frames to calibration_results/ptc_<gain>dB_<n>/ and fits them with analysis.ptc.analyze_run.
+Saves raw .npy frames to U:\\eng_research_cisl\\syc\\autonomous_microscopy\\PTC\\ptc_<gain>dB_<n>\\ and fits them with analysis.ptc.analyze_run.
 Pauses for you to switch the light on, to approve the exposure list, and to cap the camera.
 
 Run from the project root, for example:
@@ -36,8 +36,8 @@ parser.add_argument("--save-size", type=int, default=1024, help="central crop sa
 parser.add_argument("--max-exposure-s", type=seconds, default=2.0, help="give up finding saturation past this (default 2)")
 args = parser.parse_args()
 
-SAVE_DIR_BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             "calibration_results", f"ptc_{args.gain_db:g}dB")
+DATA_ROOT = r"U:\eng_research_cisl\syc\autonomous_microscopy\PTC"   # research share, not the home drive (quota)
+SAVE_DIR_BASE = os.path.join(DATA_ROOT, f"ptc_{args.gain_db:g}dB")
 
 # On-camera processing that changes pixel statistics, and the value that switches each off.
 # camera.py already sets Mono16 and turns auto exposure / auto gain off; these are otherwise left as found.

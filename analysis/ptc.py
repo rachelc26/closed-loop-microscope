@@ -1,6 +1,6 @@
 """Photon transfer curve (PTC) analysis.
 
-    uv run python -m analysis.ptc calibration_results\\ptc_6dB_1   # refit a saved run (from experiments.ptc)
+    uv run python -m analysis.ptc U:\\eng_research_cisl\\syc\\autonomous_microscopy\\PTC\\ptc_6dB_1   # refit a saved run
     uv run python -m analysis.ptc                                  # self-test on synthetic frames
 """
 import json
@@ -93,6 +93,7 @@ def fit_ptc(
     return {
         "gain_K_adu_per_e": float(slope_K),
         "read_noise_adu": read_noise_adu,
+        "intercept_adu2": float(intercept_read_var),   # signed; read_noise_adu clamps it at 0
         "read_noise_e": float(read_noise_e),
         "sat_signal_adu": sat_signal,
         "fwc_e": float(fwc_e),
@@ -106,10 +107,13 @@ def plot_ptc(
     fit_res: dict,
     save_path: Optional[str] = None,
     show: bool = True,
+    read_noise: Optional[Tuple[float, float]] = None,
 ) -> None:
-    """Plot linear (EMVA 1288) and log-log Photon Transfer Curves."""
+    """Plot linear (EMVA 1288) and log-log Photon Transfer Curves.
+    read_noise: (ADU, e-) measured from darks, for the log-log model and title; default is the fit intercept."""
     K = fit_res["gain_K_adu_per_e"]
-    rn_adu = fit_res["read_noise_adu"]
+    fit_rn_adu = fit_res["read_noise_adu"]
+    rn_adu, rn_e = read_noise if read_noise is not None else (fit_rn_adu, fit_res["read_noise_e"])
     mask = fit_res["fit_mask"]
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
@@ -119,7 +123,7 @@ def plot_ptc(
     ax.scatter(means, variances, label="Measured pairs", alpha=0.75)
     ax.scatter(means[mask], variances[mask], color="tab:orange", label="Linear fit region")
     x_line = np.linspace(0, fit_res["sat_signal_adu"], 200)
-    ax.plot(x_line, K * x_line + rn_adu**2, "k--", label=f"Fit: K={K:.4f} ADU/e-")
+    ax.plot(x_line, K * x_line + fit_rn_adu**2, "k--", label=f"Fit: K={K:.4f} ADU/e-")
     ax.set_xlabel("Mean Signal - Dark Offset (ADU)")
     ax.set_ylabel("Temporal Variance (ADU²)")
     ax.set_title("Linear PTC (EMVA 1288)")
@@ -138,7 +142,7 @@ def plot_ptc(
     )
     ax.set_xlabel("Mean Signal - Dark Offset (ADU)")
     ax.set_ylabel("Temporal Noise σ (ADU)")
-    ax.set_title(f"Log-Log PTC | Read Noise: {rn_adu:.2f} ADU ({fit_res['read_noise_e']:.2f} e-)")
+    ax.set_title(f"Log-Log PTC | Read Noise: {rn_adu:.2f} ADU ({rn_e:.2f} e-)")
     ax.legend()
     ax.grid(True, which="both", alpha=0.3)
 
@@ -215,10 +219,21 @@ def analyze_run(run_dir, roi_size: int = 256) -> dict:
     means, variances, clipped = np.array(means), np.array(variances), np.array(clipped)
 
     fit = fit_ptc(means, variances, valid=clipped == 0)
-    K, rn, mask = fit["gain_K_adu_per_e"], fit["read_noise_adu"], fit["fit_mask"]
+    K, mask = fit["gain_K_adu_per_e"], fit["fit_mask"]
+    # Read noise from the dark pair at the shortest exposure (step 0): no dark current or leak to speak of.
+    # Not the fit intercept (an extrapolation to zero signal, too noisy) and not the dark stack (taken at
+    # --exposure-s, so it includes dark-current / leak noise when that is long).
+    if not dark_ok[0]:
+        raise ValueError("Dark pair at the shortest exposure has clipped pixels: cannot measure read noise.")
+    rn = float(np.sqrt(dark_vars[0]))
+    rn_e = rn / K
+    # Fit intercept vs measured read variance, reported only: a few % curvature in the PTC (conversion gain
+    # changing with signal) moves the extrapolated intercept a lot, so a mismatch here is expected.
+    fit_rn = fit["read_noise_adu"]
+    intercept_e2, read_var_e2 = fit["intercept_adu2"] / K ** 2, rn_e ** 2
 
     # log-log slope of the shot noise alone over the fit range; 0.5 for a linear camera
-    shot = variances[mask] - dark_rn ** 2
+    shot = variances[mask] - rn ** 2
     ok = shot > 0
     slope = float(np.polyfit(np.log(means[mask][ok]), 0.5 * np.log(shot[ok]), 1)[0])
 
@@ -235,7 +250,6 @@ def analyze_run(run_dir, roi_size: int = 256) -> dict:
     shift = int(np.gcd.reduce(np.unique(dark_stack[:2]).astype(np.int64)))
 
     checks = {
-        "fit read variance within 20% of dark stack": bool(abs(rn ** 2 - dark_rn ** 2) <= 0.2 * dark_rn ** 2),
         "log-log slope 0.45-0.55": bool(0.45 <= slope <= 0.55),
         "light drift between A and B < 0.5% (fit points)": bool(np.max(np.array(drifts)[mask]) < 0.005),
         "at least 5 points in fit": bool(mask.sum() >= 5),
@@ -246,7 +260,11 @@ def analyze_run(run_dir, roi_size: int = 256) -> dict:
         "gain_db": meta["camera"]["gain_db"],
         "mono16": sim,
         "native": {k: v / shift for k, v in sim.items()} | {"bit_shift_factor": shift},
-        "read_noise_e": fit["read_noise_e"],
+        "read_noise_e": rn_e,
+        "read_noise_exposure_s": float(meta["exposures_s"][0]),
+        "fit_intercept_read_noise_adu": fit_rn,
+        "fit_intercept_e2": intercept_e2,
+        "read_var_e2": read_var_e2,
         "fwc_e": fit["fwc_e"],
         "dark_stack_read_noise_adu": dark_rn,
         "dark_stack_exposure_s": meta["args"]["exposure_s"],
@@ -256,7 +274,7 @@ def analyze_run(run_dir, roi_size: int = 256) -> dict:
     }
     (run_dir / "ptc_result.json").write_text(json.dumps(result, indent=2))
 
-    plot_ptc(means, variances, fit, save_path=str(run_dir / "ptc.png"), show=False)
+    plot_ptc(means, variances, fit, save_path=str(run_dir / "ptc.png"), show=False, read_noise=(rn, rn_e))
     def pair(i):
         return tuple(np.load(run_dir / f"step_{i:02d}_bright.npy").astype(np.float64))
     top_fit = int(np.flatnonzero(mask)[-1])
@@ -265,11 +283,14 @@ def analyze_run(run_dir, roi_size: int = 256) -> dict:
                  ("highest light (past saturation)", *pair(n_steps - 1)),
                  ("dark", dark_stack[0], dark_stack[1])], roi_size, str(run_dir / "checks.png"))
 
-    print(f"K = {K:.4f} ADU/e-, read noise = {rn:.2f} ADU ({fit['read_noise_e']:.2f} e-), "
+    print(f"K = {K:.4f} ADU/e-, read noise = {rn:.2f} ADU ({rn_e:.2f} e-) at the shortest exposure, "
+          f"dark stack noise = {dark_rn:.2f} ADU ({dark_rn / K:.2f} e-) at {meta['args']['exposure_s'] * 1e3:.3f} ms, "
           f"dark = {dark_mean:.1f} ADU, saturation = {fit['sat_signal_adu']:.0f} ADU above dark "
           f"(FWC ~ {fit['fwc_e']:.0f} e-), values are multiples of {shift}")
     print(f"Dark vs exposure: offset = {a_off:.1f} + {b_off:.1f}*t ADU, noise var = {c_var:.0f} + {d_var:.0f}*t ADU^2 "
           f"(t in s, valid {t[ok_d].min():.6f}-{t[ok_d].max():.6f} s)")
+    print(f"  INFO  fit intercept {intercept_e2:.2f} e-^2 vs read variance from darks {read_var_e2:.2f} e-^2 "
+          f"(not checked: PTC curvature makes the intercept unreliable)")
     for name, passed in checks.items():
         print(f"  {'PASS' if passed else 'WARN'}  {name}")
     print(f"Saved ptc_result.json, ptc.png, checks.png in {run_dir}")
