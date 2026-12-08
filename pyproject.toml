@@ -1,0 +1,25 @@
+[project]
+name = "hardware-stuff"
+version = "0.1.0"
+description = "Microscope rig control: camera, z stage, SLM, autorefocus"
+requires-python = "==3.12.*"
+dependencies = [
+    "imagingcontrol4",   # camera (The Imaging Source)
+    "matplotlib>=3.11.2",
+    "numpy",
+    "pillow",
+    "pylablib",          # Thorlabs stage
+    "torch",             # autorefocus models
+]
+
+[tool.uv]
+package = false                          # scripts only; run with `uv run python -m experiments.<name>`
+environments = ["sys_platform == 'win32'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true                          # only torch comes from here
