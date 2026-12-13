@@ -4,7 +4,12 @@ Needs the IC4 GenTL driver for USB3 Vision cameras (installed on this PC). No DL
 
     with Camera(exposure_us=90909, gain_db=6.0) as cam:
         img = cam.snap()          # 2D uint16 array, top row first
+
+The camera is software triggered: it sits idle until snap(), then exposes one frame. So a frame never
+contains light from before the snap() call, and there are no old frames to discard.
 """
+import queue
+
 import imagingcontrol4 as ic4
 
 _library_ready = False
@@ -23,8 +28,22 @@ def list_cameras():
     return [(d.model_name, d.serial) for d in ic4.DeviceEnum.devices()]
 
 
+class _FrameListener(ic4.QueueSinkListener):
+    """Hands each arriving frame from IC4's sink thread to the main thread."""
+
+    def __init__(self):
+        self.frames = queue.Queue()
+
+    def sink_connected(self, sink, image_type, min_buffers_required):
+        return True    # accept the stream; the sink allocates its own buffers
+
+    def frames_queued(self, sink):
+        while (buf := sink.try_pop_output_buffer()) is not None:
+            self.frames.put(buf)
+
+
 class Camera:
-    """16-bit mono camera with manual exposure and gain.
+    """16-bit mono camera with manual exposure and gain, software triggered.
 
     exposure_us / gain_db left as None keep whatever the camera currently has."""
 
@@ -47,7 +66,11 @@ class Camera:
         if gain_db is not None:
             self.gain_db = gain_db
 
-        self.sink = ic4.SnapSink(accepted_pixel_formats=[ic4.PixelFormat.Mono16])
+        # expose only on TRIGGER_SOFTWARE, sent by _grab()
+        self.props.try_set_value(ic4.PropId.TRIGGER_SELECTOR, "FrameStart")
+        self.props.set_value(ic4.PropId.TRIGGER_MODE, "On")
+        self.listener = _FrameListener()
+        self.sink = ic4.QueueSink(self.listener, accepted_pixel_formats=[ic4.PixelFormat.Mono16])
         self.grabber.stream_setup(self.sink)
 
     # exposure and gain can change while streaming
@@ -67,32 +90,54 @@ class Camera:
     def gain_db(self, value):
         self.props.set_value(ic4.PropId.GAIN, float(value))
 
-    def snap(self, discard=0, timeout_ms=None):
-        """Return the next frame as a 2D uint16 array.
+    def _drop_frames(self):
+        """Release frames nobody collected, e.g. one that arrived after its snap() timed out."""
+        while True:
+            try:
+                self.listener.frames.get_nowait().release()
+            except queue.Empty:
+                return
 
-        discard: frames to throw away first, e.g. 1 after changing exposure so the
-        returned frame was fully exposed with the new setting."""
+    def _grab(self, timeout_ms=None):
+        """Trigger one exposure and return its ImageBuffer; the caller releases it."""
         if timeout_ms is None:
-            timeout_ms = int(3 * self.exposure_us / 1000) + 1000
-        for _ in range(discard):
-            self.sink.snap_single(timeout_ms).release()
-        buf = self.sink.snap_single(timeout_ms)
+            timeout_ms = self.exposure_us / 1000 + 2000    # exposure, plus ample time for readout and USB
+        self._drop_frames()
+        self.props.execute_command(ic4.PropId.TRIGGER_SOFTWARE)
+        try:
+            return self.listener.frames.get(timeout=timeout_ms / 1000)
+        except queue.Empty:
+            raise TimeoutError(f"no frame within {timeout_ms:.0f} ms of the trigger "
+                               f"(exposure {self.exposure_us / 1000:.3f} ms)") from None
+
+    @staticmethod
+    def _to_array(buf):
         img = buf.numpy_copy()
-        buf.release()
         return img[..., 0] if img.ndim == 3 else img
+
+    def snap(self, discard=0, timeout_ms=None):
+        """Expose one frame now and return it as a 2D uint16 array.
+
+        discard: frames to expose and throw away first. Not needed to flush old frames (there are none)."""
+        for _ in range(discard):
+            self._grab(timeout_ms).release()
+        buf = self._grab(timeout_ms)
+        try:
+            return self._to_array(buf)
+        finally:
+            buf.release()
 
     def snap_png(self, path, discard=0, timeout_ms=None):
-        """Snap the next frame and save it as a 16-bit grayscale PNG with the camera library's
+        """Expose one frame now and save it as a 16-bit grayscale PNG with the camera library's
         own writer. Returns the frame as a 2D uint16 array too, e.g. for checking its maximum."""
-        if timeout_ms is None:
-            timeout_ms = int(3 * self.exposure_us / 1000) + 1000
         for _ in range(discard):
-            self.sink.snap_single(timeout_ms).release()
-        buf = self.sink.snap_single(timeout_ms)
-        buf.save_as_png(str(path))
-        img = buf.numpy_copy()
-        buf.release()
-        return img[..., 0] if img.ndim == 3 else img
+            self._grab(timeout_ms).release()
+        buf = self._grab(timeout_ms)
+        try:
+            buf.save_as_png(str(path))
+            return self._to_array(buf)
+        finally:
+            buf.release()
 
     def settings(self):
         """Settings as read back from the camera, for run metadata."""
@@ -105,12 +150,15 @@ class Camera:
             "height": self.props.get_value_int(ic4.PropId.HEIGHT),
             "exposure_us": self.exposure_us,
             "gain_db": self.gain_db,
+            "trigger_mode": self.props.get_value_str(ic4.PropId.TRIGGER_MODE),
         }
 
     def close(self):
         if self.grabber.is_streaming:
             self.grabber.stream_stop()
+        self._drop_frames()
         if self.grabber.is_device_open:
+            self.props.try_set_value(ic4.PropId.TRIGGER_MODE, "Off")    # so other software sees live video
             self.grabber.device_close()
 
     def __enter__(self):
