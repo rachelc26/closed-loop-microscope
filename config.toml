@@ -1,0 +1,25 @@
+# Rig defaults, read by devices/, experiments/ and utils/ (tomllib). Change a value here rather than in the scripts.
+# Single-quoted strings are literal (no \ escapes).
+
+[paths]
+data_root = 'U:\eng_research_cisl\syc\autonomous_microscopy'   # research share, not the home drive (quota)
+
+[stage]
+z_serial = "27266403"
+
+[slm]
+blink_dir = 'C:\Program Files\Meadowlark Optics\Blink OverDrive Plus'
+board = 1
+shape = [1152, 1920]                     # rows, cols
+ratio = 4.875                            # SLM pixels per sim grid pixel; with [optics] N it sets the pupil size on the SLM
+lut = 'LUT Files\slm5439_at635.LUT'     # relative to blink_dir (or absolute)
+wfc = 'WFC Files\SLM5439.bmp'           # wavefront correction, relative to blink_dir (or absolute)
+
+[optics]
+# Optical system; sets the pupil size on the SLM (utils/optics.py; dual_fov configs/params.toml)
+N = 512                # sim grid size (phases are computed at SLM resolution, not on this grid)
+pix_size_m = 2.76e-6   # camera pixel
+wavelength_m = 509e-9
+NA = 0.5
+mag = 16.6
+n_immersion = 1.0      # immersion index in the defocus phase

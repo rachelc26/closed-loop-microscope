@@ -1,34 +1,91 @@
 r"""Meadowlark SLM through the Blink OverDrive Plus SDK (Blink_C_wrapper.dll from the Blink install).
 
-Same calls and arguments as autorefocus_v3.py. The LUT and wavefront correction (WFC) are always loaded.
+From phase to SLM:
+  1. slm_grid()      pupil coordinates at SLM resolution (nothing is upsampled)
+  2. utils.optics    each phase component in rad on that grid (edof, tilt, defocus, ...)
+  3. build_phase()   sum of the components, and of saved .bmp masks if any
+  4. wrap()          wrap the sum once to 8 bits, 256 levels per 2 pi: this is the mask, and what is saved as .bmp
+     SLM.show()      add the wavefront correction (WFC, also 256 levels per 2 pi) mod 256 and write it. The SDK
+                     applies the LUT (level -> drive value, loaded when the SLM opens) on the way to the SLM.
 
 In other scripts:
-    from devices.slm import SLM, load_mask
-    with SLM() as slm:                  # default LUT/WFC below; pass lut_path=/wfc_path= to use others
-        slm.show(mask)                  # uint8 (1152, 1920); the WFC is added before writing
-        slm.show_file("x.bmp")          # same, loading the mask from an 8-bit image file
+    from devices.slm import SLM, build_mask
+    mask = build_mask({"edof": {"weights": w}, "tilt": {"t": 25}, "defocus": {"dz_um": -75}})   # steps 1-4
+    mask = build_mask({"defocus": {"dz_um": 20}}, files=["a.bmp"])                              # saved mask + defocus
+    with SLM() as slm:                  # default LUT/WFC from config.toml; pass lut_path=/wfc_path= to use others
+        slm.show(mask)                  # uint8 (1152, 1920)
+        slm.show_file("x.bmp")          # same, from an 8-bit image file
 
 From the command line (run from the project root):
     uv run python -m devices.slm path\to\mask.bmp                  # show one mask, hold until Enter
     uv run python -m devices.slm masks\*.bmp --interval-s 0.5      # step through several
-    uv run python -m devices.slm --blank                            # all-zero mask (WFC only), to test the SLM
+    uv run python -m devices.slm --blank                            # flat mask (WFC only), to test the SLM
+    uv run python -m devices.slm mask.bmp --defocus-um 50           # mask + 50 um of SLM defocus
 
-Building masks (defocus, tilt, ...) is not done here: experiments or refocus_helpers make the array, this shows it.
+LUT/WFC paths, SLM shape and ratio are read from config.toml at the repo root.
 """
 import argparse
 import ctypes
 import glob
 import time
+import tomllib
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+import torch
 from PIL import Image
 
-BLINK_DIR = Path(r"C:\Program Files\Meadowlark Optics\Blink OverDrive Plus")
-BOARD = 1
-SHAPE = (1152, 1920)   # rows, cols
-DEFAULT_LUT = BLINK_DIR / "LUT Files" / "slm5439_at635.LUT"
-DEFAULT_WFC = BLINK_DIR / "WFC Files" / "SLM5439.bmp"
+from utils.optics import OPTICS, PHASES, pupil_grid
+
+with open(Path(__file__).resolve().parent.parent / "config.toml", "rb") as f:
+    _slm = tomllib.load(f)["slm"]
+BLINK_DIR = Path(_slm["blink_dir"])
+BOARD = _slm["board"]
+SHAPE = tuple(_slm["shape"])   # rows, cols
+FIELD = 2 * round(OPTICS["N"] * _slm["ratio"] / 2)   # SLM pixels across the full sim field (sets the pupil size)
+DEFAULT_LUT = BLINK_DIR / _slm["lut"]   # an absolute path in the config replaces BLINK_DIR
+DEFAULT_WFC = BLINK_DIR / _slm["wfc"]
+LEVELS = 256                   # 8-bit levels per 2 pi
+
+
+# ── Phase -> 8-bit mask ──
+@lru_cache
+def slm_grid():
+    """Pupil grid (utils.optics.Grid) at SLM resolution, centred on the SLM."""
+    return pupil_grid(SHAPE, FIELD)
+
+
+def build_phase(design={}, files=()):
+    """Sum of phases in rad on the SLM grid, unwrapped.
+
+    design: {component: params}, e.g. {"edof": {"weights": w}, "tilt": {"t": 25}}; names as in utils.optics.PHASES.
+    files: list of saved mask images to add.
+    With neither, the phase is 0 everywhere (a flat mask)."""
+    total = torch.zeros(SHAPE, dtype=torch.float64)
+    for name, params in design.items():
+        total += PHASES[name](slm_grid(), **params)
+    for path in files:
+        total += load_phase(path)
+    return total
+
+
+def wrap(phase):
+    """Wrap a phase (rad, SLM grid) to a uint8 mask, LEVELS per 2 pi; 0 outside the pupil.
+    Phase 0 is level 128 (a constant offset, as in the earlier mask scripts)."""
+    levels = torch.round((phase + torch.pi) / (2 * torch.pi) * LEVELS) % LEVELS
+    return (levels * slm_grid().aperture).numpy().astype(np.uint8)
+
+
+def build_mask(design={}, files=()):
+    """uint8 SLM mask of a design and/or saved masks (see build_phase)."""
+    return wrap(build_phase(design, files))
+
+
+# ── Files ──
+def save_bmp(mask, path):
+    """Save a uint8 SLM image as an 8-bit grayscale .bmp."""
+    Image.fromarray(np.asarray(mask, dtype=np.uint8)).save(path)
 
 
 def load_mask(path, shape=SHAPE):
@@ -42,6 +99,11 @@ def load_mask(path, shape=SHAPE):
     return mask
 
 
+def load_phase(path):
+    """A saved mask back as phase in rad (undoes wrap), so that other phases can be added to it."""
+    return torch.from_numpy(load_mask(path).astype(np.float64)) * (2 * torch.pi / LEVELS) - torch.pi
+
+
 class SLM:
     shape = SHAPE
 
@@ -50,8 +112,7 @@ class SLM:
         for kind, path in (("LUT", self.lut_path), ("WFC", self.wfc_path)):   # check before opening the SDK
             if not Path(path).exists():
                 raise FileNotFoundError(f"{kind} file not found: {path}")
-        # uint16 so the addition in show() doesn't wrap before its own mod 256
-        self.wfc = load_mask(self.wfc_path).astype(np.uint16)
+        self.wfc = load_mask(self.wfc_path)
         self.current = None   # last mask shown (before the WFC), for metadata
         self._sdk_open = False
         self.blink = b = ctypes.WinDLL(str(sdk_path))
@@ -76,6 +137,7 @@ class SLM:
             raise RuntimeError("no SLM board found: check that the SLM is powered and that Device Manager shows "
                                "'SLM P1920' (driver: SLMP1920_MSI.inf in the Blink install folder)")
 
+        # The LUT is applied by the SLM from here on, to every image Write_image sends
         if b.Load_LUT_file(BOARD, self.lut_path.encode()) != 0:
             msg = self.last_error()
             self.close()
@@ -86,12 +148,11 @@ class SLM:
         return msg.decode() if msg else ""
 
     def show(self, mask, timeout_ms=5000):
-        """Write a uint8 phase mask, with the wavefront correction added (mod 256)."""
-        mask = np.asarray(mask)
+        """Write a uint8 mask (see wrap) with the WFC added mod 256; the SDK then applies the LUT."""
+        mask = np.asarray(mask, dtype=np.uint8)
         if mask.shape != self.shape:
             raise ValueError(f"mask shape {mask.shape}, SLM is {self.shape}")
-        corrected = (mask.astype(np.uint16) + self.wfc) % 256
-        flat = np.ascontiguousarray(corrected, dtype=np.uint8).ravel()
+        flat = np.ascontiguousarray(mask + self.wfc).ravel()   # uint8 + uint8 overflows at 256 = 2 pi: the wrap we want
         result = self.blink.Write_image(BOARD, flat.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                                         flat.size, 0, 0, timeout_ms)
         if result == -1:   # Meadowlark's examples treat -1 as a failed DMA write
@@ -122,29 +183,39 @@ class SLM:
 
 if __name__ == "__main__":
     # Command-line examples, run from e:\hardware_stuff:
-    #   uv run python -m devices.slm --blank                                  # all-zero mask (WFC only): SLM test
+    #   uv run python -m devices.slm --blank                                  # flat mask (WFC only): SLM test
     #   uv run python -m devices.slm C:\path\to\mask.bmp                     # show one mask, hold until Enter
     #   uv run python -m devices.slm C:\path\to\masks\*.bmp --interval-s 0.5 # step through masks, 0.5 s each
     #   uv run python -m devices.slm mask_a.bmp mask_b.bmp --loops 3          # cycle two masks 3 times (Enter)
     #   uv run python -m devices.slm mask.bmp --lut other.LUT --wfc other.bmp # non-default LUT / WFC files
+    #   uv run python -m devices.slm mask.bmp --defocus-um 50                 # mask + 50 um defocus
+    #   uv run python -m devices.slm mask_a.bmp mask_b.bmp --combine          # show the sum of the masks
     #   uv run python -m devices.slm --help                                   # all options
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("masks", nargs="*", help="mask image file(s), 8-bit grayscale 1152x1920; wildcards allowed")
-    parser.add_argument("--blank", action="store_true", help="show an all-zero mask (WFC only) instead of files")
+    parser.add_argument("--blank", action="store_true", help="show a flat mask (WFC only) instead of files")
     parser.add_argument("--lut", default=str(DEFAULT_LUT), help="LUT file (default: %(default)s)")
     parser.add_argument("--wfc", default=str(DEFAULT_WFC), help="wavefront correction image (default: %(default)s)")
     parser.add_argument("--interval-s", type=float, default=None,
                         help="seconds per mask; if omitted, press Enter to advance")
     parser.add_argument("--loops", type=int, default=1, help="times to repeat the mask sequence (default: 1)")
+    parser.add_argument("--defocus-um", type=float, default=0.0, help="defocus added to every mask, um (default 0)")
+    parser.add_argument("--combine", action="store_true", help="show the sum of all the masks as one mask")
     args = parser.parse_args()
 
     paths = sorted(p for pattern in args.masks for p in (glob.glob(pattern) or [pattern]))
+    # build all first so a bad file fails before the SLM opens
+    design = {"defocus": {"dz_um": args.defocus_um}} if args.defocus_um else {}
     if args.blank:
-        masks = [("blank", np.zeros(SHAPE, dtype=np.uint8))]
+        masks = [("blank", build_mask(design))]
+    elif paths and args.combine:
+        masks = [(" + ".join(paths), build_mask(design, paths))]
     elif paths:
-        masks = [(p, load_mask(p)) for p in paths]   # load all first so a bad file fails before the SLM opens
+        masks = [(p, build_mask(design, [p])) for p in paths]
     else:
         parser.error("give mask file(s) or --blank")
+    if args.defocus_um:
+        print(f"defocus {args.defocus_um:+g} um added to each mask")
 
     with SLM(lut_path=args.lut, wfc_path=args.wfc) as slm:
         print(f"SLM ready ({slm.n_boards} board(s)): {slm.settings()}")
